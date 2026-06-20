@@ -331,6 +331,17 @@ fn verify_stripe_signature(
         return Err(ApiError::BadRequest("Invalid Stripe signature format".to_string()));
     }
 
+    // Reject stale timestamps to prevent replay attacks (Stripe default tolerance: 5 min).
+    let ts: i64 = timestamp
+        .parse()
+        .map_err(|_| ApiError::BadRequest("Invalid Stripe timestamp".to_string()))?;
+    let now = chrono::Utc::now().timestamp();
+    if (now - ts).abs() > 300 {
+        return Err(ApiError::BadRequest(
+            "Stripe webhook timestamp outside tolerance".to_string(),
+        ));
+    }
+
     // Construct the signed payload: timestamp.payload
     let signed_payload = format!("{timestamp}.");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
@@ -338,12 +349,12 @@ fn verify_stripe_signature(
     mac.update(signed_payload.as_bytes());
     mac.update(payload);
 
-    let expected = mac.finalize().into_bytes();
-    let expected_hex = hex::encode(expected);
-
-    if expected_hex != signature {
-        return Err(ApiError::BadRequest("Invalid webhook signature".to_string()));
-    }
+    // Decode the provided signature and verify in constant time. `verify_slice`
+    // performs a constant-time comparison, unlike the previous `!=` on hex strings.
+    let provided_sig = hex::decode(signature)
+        .map_err(|_| ApiError::BadRequest("Invalid webhook signature".to_string()))?;
+    mac.verify_slice(&provided_sig)
+        .map_err(|_| ApiError::BadRequest("Invalid webhook signature".to_string()))?;
 
     Ok(())
 }
