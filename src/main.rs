@@ -131,6 +131,11 @@ async fn main() -> std::io::Result<()> {
             .wrap(cors)
             .app_data(db_data.clone())
             .app_data(config_data.clone())
+            // SV-M4: set an explicit JSON body limit. The actix default for
+            // `web::Json` is 2 MB, which would reject legitimately large
+            // encrypted vault blobs on /sync/vault (base64 ~+33%). 10 MB leaves
+            // headroom while still bounding memory per request.
+            .app_data(web::JsonConfig::default().limit(10 * 1024 * 1024))
             .configure(routes::configure)
     })
     .bind(&bind_addr)?
