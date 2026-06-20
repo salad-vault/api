@@ -1,6 +1,8 @@
 use actix_web::{post, web, HttpRequest, HttpResponse};
 use base64::Engine;
-use rusqlite::params;
+use hmac::{Hmac, Mac};
+use rusqlite::{params, OptionalExtension};
+use sha2::Sha256;
 
 use crate::config::Config;
 use crate::error::ApiError;
@@ -255,7 +257,11 @@ pub async fn logout(
 /// Return the auth_salt for a given blind_id so the client can
 /// derive the auth_hash before calling /auth/login.
 #[actix_web::get("/auth/salt/{blind_id}")]
-pub async fn get_salt(db: DbPool, path: web::Path<String>) -> Result<HttpResponse, ApiError> {
+pub async fn get_salt(
+    db: DbPool,
+    config: web::Data<Config>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ApiError> {
     let blind_id = path.into_inner();
     let conn = db.get().map_err(|e| ApiError::Internal(e.to_string()))?;
 
@@ -265,7 +271,18 @@ pub async fn get_salt(db: DbPool, path: web::Path<String>) -> Result<HttpRespons
             params![blind_id],
             |row| row.get(0),
         )
-        .map_err(|_| ApiError::NotFound("User not found".to_string()))?;
+        .optional()?
+        .unwrap_or_else(|| {
+            // SV-L10: for an unknown account, return a deterministic pseudo-random
+            // salt (HMAC of the blind_id under a server secret) instead of 404, so
+            // this endpoint is not an account-existence oracle. A subsequent
+            // /auth/login still returns a generic 401 for both unknown and bad-hash.
+            let mut mac = <Hmac<Sha256>>::new_from_slice(config.jwt_secret.as_bytes())
+                .expect("HMAC accepts any key length");
+            mac.update(b"saladvault:auth_salt_decoy:");
+            mac.update(blind_id.as_bytes());
+            mac.finalize().into_bytes().to_vec()
+        });
 
     let salt_b64 = base64::engine::general_purpose::STANDARD.encode(&salt_bytes);
 

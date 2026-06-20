@@ -210,8 +210,29 @@ pub async fn send_verification_code(
     config: web::Data<Config>,
     body: web::Json<SendVerificationCodeRequest>,
 ) -> Result<HttpResponse, ApiError> {
-    // Basic email format validation
-    if !body.email.contains('@') || body.email.len() < 5 {
+    // SV-L5: stricter email plausibility check than the previous `contains('@')`
+    // (exactly one '@', non-empty local part, a dotted domain). The address is
+    // also RFC-parsed by `lettre` before the SMTP send.
+    fn is_plausible_email(email: &str) -> bool {
+        let email = email.trim();
+        if email.len() < 6 || email.len() > 254 {
+            return false;
+        }
+        let mut parts = email.split('@');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(local), Some(domain), None) => {
+                !local.is_empty()
+                    && domain.len() >= 3
+                    && domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+                    && !domain.contains("..")
+            }
+            _ => false,
+        }
+    }
+
+    if !is_plausible_email(&body.email) {
         return Err(ApiError::BadRequest("Invalid email format".to_string()));
     }
 

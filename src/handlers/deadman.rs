@@ -186,10 +186,17 @@ pub async fn update_config(
 ) -> Result<HttpResponse, ApiError> {
     let blind_id = extract_blind_id_from_request(&req, &config)?;
 
-    let recovery_blob: Option<Vec<u8>> = body
-        .recovery_blob_enc
-        .as_ref()
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+    // SV-L11: reject a malformed recovery blob instead of silently storing NULL,
+    // which would leave the Dead Man's Switch permanently unable to fire while
+    // the API still returned 200 ("config saved").
+    let recovery_blob: Option<Vec<u8>> = match body.recovery_blob_enc.as_ref() {
+        Some(b64) => Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| ApiError::BadRequest("Invalid recovery blob encoding".to_string()))?,
+        ),
+        None => None,
+    };
 
     // SV-H7: encrypt the recipient email at rest before it touches the DB.
     let recipient_email_enc = encrypt_recipient(&body.recipient_email, &config.mfa_encryption_key)?;

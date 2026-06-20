@@ -575,3 +575,94 @@ async fn test_webhook_subscription_downgrade_and_idempotency() {
         .to_request();
     assert_eq!(test::call_service(&app, req2).await.status(), 200);
 }
+
+#[actix_web::test]
+async fn test_delete_account_requires_valid_totp() {
+    // SV-L8 coverage (+ exercises the SV-M8 lockout path): account deletion
+    // requires a valid TOTP — a wrong code is rejected, a correct one deletes.
+    let pool = db::create_pool_in_memory().unwrap();
+    let db_data = web::Data::new(pool);
+    let config = test_config();
+    let config_data = web::Data::new(config.clone());
+
+    let totp_secret = [0x11u8; 20];
+    {
+        let conn = db_data.get().unwrap();
+        conn.execute(
+            "INSERT INTO server_users (blind_id, auth_hash, auth_salt) VALUES ('del_user', 'h', X'00')",
+            [],
+        )
+        .unwrap();
+        let enc = crate::crypto::encrypt_at_rest(&totp_secret, &config.mfa_encryption_key).unwrap();
+        conn.execute(
+            "INSERT INTO mfa_secrets (blind_id, totp_secret_enc, enabled) VALUES ('del_user', ?1, 1)",
+            rusqlite::params![enc],
+        )
+        .unwrap();
+    }
+
+    let app = test::init_service(
+        App::new()
+            .app_data(db_data.clone())
+            .app_data(config_data)
+            .configure(routes::configure),
+    )
+    .await;
+
+    let token = crate::middleware::auth::create_access_token("del_user", &config).unwrap();
+    let auth = format!("Bearer {token}");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let step = now / 30;
+    let valid: Vec<String> = (step - 1..=step + 1)
+        .map(|s| generate_test_totp(&totp_secret, s))
+        .collect();
+    let mut wrong = "000000".to_string();
+    let mut n = 0;
+    while valid.contains(&wrong) {
+        n += 1;
+        wrong = format!("{n:06}");
+    }
+
+    // ── Wrong TOTP → 401, account preserved ──
+    let req = test::TestRequest::post()
+        .uri("/auth/account/delete")
+        .insert_header(("Authorization", auth.clone()))
+        .set_json(serde_json::json!({ "totp_code": wrong }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 401);
+    {
+        let conn = db_data.get().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM server_users WHERE blind_id = 'del_user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "account must survive a wrong TOTP");
+    }
+
+    // ── Correct TOTP → 200, account deleted (CASCADE) ──
+    let code = generate_test_totp(&totp_secret, step);
+    let req = test::TestRequest::post()
+        .uri("/auth/account/delete")
+        .insert_header(("Authorization", auth))
+        .set_json(serde_json::json!({ "totp_code": code }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+    {
+        let conn = db_data.get().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM server_users WHERE blind_id = 'del_user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "account must be deleted");
+    }
+}

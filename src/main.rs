@@ -10,6 +10,7 @@ mod routes;
 use actix_cors::Cors;
 use actix_governor::{Governor, GovernorConfigBuilder, KeyExtractor, SimpleKeyExtractionError};
 use actix_web::dev::ServiceRequest;
+use actix_web::middleware::DefaultHeaders;
 use actix_web::{web, App, HttpServer};
 use std::net::{IpAddr, SocketAddr};
 
@@ -129,6 +130,15 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .wrap(Governor::new(&governor_conf))
             .wrap(cors)
+            // SV-L7: defense-in-depth security headers shipped in-binary so they
+            // hold even if the reverse proxy is misconfigured. HSTS is
+            // intentionally omitted — it belongs at the nginx TLS layer.
+            .wrap(
+                DefaultHeaders::new()
+                    .add(("X-Content-Type-Options", "nosniff"))
+                    .add(("X-Frame-Options", "DENY"))
+                    .add(("Referrer-Policy", "no-referrer")),
+            )
             .app_data(db_data.clone())
             .app_data(config_data.clone())
             // SV-M4: set an explicit JSON body limit. The actix default for
