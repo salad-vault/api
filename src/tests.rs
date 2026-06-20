@@ -71,6 +71,16 @@ fn seed_verified_email(pool: &db::DbPool, blind_id: &str) {
     .unwrap();
 }
 
+/// Build a valid Stripe webhook signature header (`t=…,v1=…`) for a payload.
+fn stripe_sig(secret: &str, ts: i64, payload: &str) -> String {
+    use sha2::Sha256;
+    let signed = format!("{ts}.{payload}");
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(signed.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    format!("t={ts},v1={sig}")
+}
+
 // ── Tests ──
 
 #[actix_web::test]
@@ -484,4 +494,84 @@ async fn test_mfa_lockout_blocks_challenge_reissue() {
         429,
         "re-issuing a challenge during lockout must be blocked"
     );
+}
+
+#[actix_web::test]
+async fn test_webhook_subscription_downgrade_and_idempotency() {
+    // SV-H4 + SV-M9: a customer.subscription.updated with status 'past_due' must
+    // revoke access (status persisted, gate denies), and a replayed event id is
+    // an idempotent no-op.
+    let pool = db::create_pool_in_memory().unwrap();
+    let db_data = web::Data::new(pool);
+    let mut config = test_config();
+    config.stripe_webhook_secret = "whsec_test".to_string();
+    let config_data = web::Data::new(config);
+
+    {
+        let conn = db_data.get().unwrap();
+        conn.execute(
+            "INSERT INTO server_users (blind_id, auth_hash, auth_salt) VALUES ('wb_user', 'h', X'00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subscriptions (blind_id, stripe_customer_id, stripe_subscription_id, plan, status)
+             VALUES ('wb_user', 'cus_x', 'sub_test', 'maraicher', 'active')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let app = test::init_service(
+        App::new()
+            .app_data(db_data.clone())
+            .app_data(config_data)
+            .configure(routes::configure),
+    )
+    .await;
+
+    let payload = serde_json::json!({
+        "id": "evt_1",
+        "type": "customer.subscription.updated",
+        "data": { "object": { "id": "sub_test", "status": "past_due", "current_period_end": 1_900_000_000_i64 } }
+    })
+    .to_string();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let sig = stripe_sig("whsec_test", now, &payload);
+
+    // ── First delivery → processed, access revoked ──
+    let req = test::TestRequest::post()
+        .uri("/subscription/webhook")
+        .insert_header(("Stripe-Signature", sig.clone()))
+        .set_payload(payload.clone())
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    {
+        let conn = db_data.get().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM subscriptions WHERE blind_id = 'wb_user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "past_due", "status must reflect the Stripe downgrade");
+        assert!(
+            crate::handlers::subscription::require_active_subscription(&conn, "wb_user").is_err(),
+            "cloud sync must be denied after a downgrade"
+        );
+    }
+
+    // ── Replay the same event id → idempotent no-op (still 200) ──
+    let req2 = test::TestRequest::post()
+        .uri("/subscription/webhook")
+        .insert_header(("Stripe-Signature", sig))
+        .set_payload(payload)
+        .to_request();
+    assert_eq!(test::call_service(&app, req2).await.status(), 200);
 }

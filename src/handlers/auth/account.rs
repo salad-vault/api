@@ -5,7 +5,10 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::models::{DeleteAccountRequest, DeleteAccountResponse};
 
-use super::helpers::{decrypt_mfa_secret, extract_blind_id_from_request, verify_totp};
+use super::helpers::{
+    decrypt_mfa_secret, extract_blind_id_from_request, mfa_lock_active, record_mfa_failure,
+    verify_totp,
+};
 
 type DbPool = web::Data<crate::db::DbPool>;
 
@@ -25,6 +28,12 @@ pub async fn delete_account(
 
     let conn = db.get().map_err(|e| ApiError::Internal(e.to_string()))?;
 
+    // SV-M8: per-account MFA lockout (shared with login MFA via SV-H3). Account
+    // deletion is destructive, so throttle TOTP guessing here too.
+    if mfa_lock_active(&conn, &blind_id)? {
+        return Err(ApiError::TooManyRequests("Too many attempts".to_string()));
+    }
+
     // Load and decrypt TOTP secret
     let totp_secret_enc: Vec<u8> = conn
         .query_row(
@@ -37,6 +46,7 @@ pub async fn delete_account(
 
     // Verify TOTP code
     if !verify_totp(&totp_secret, &body.totp_code, 1) {
+        record_mfa_failure(&conn, &blind_id)?; // SV-M8
         return Err(ApiError::Unauthorized("Invalid credentials".to_string()));
     }
 

@@ -131,6 +131,15 @@ fn migrations() -> Migrations<'static> {
             "ALTER TABLE server_users ADD COLUMN mfa_failed_attempts INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE server_users ADD COLUMN mfa_locked_until TEXT;",
         ),
+        // M3: Stripe webhook idempotency (SV-M9). Records processed event ids so
+        // a replayed/retried/out-of-tolerance-window delivery becomes a no-op.
+        // Additive — appended at the end, never edit a past migration.
+        M::up(
+            "CREATE TABLE IF NOT EXISTS processed_stripe_events (
+                event_id     TEXT PRIMARY KEY,
+                processed_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        ),
     ])
 }
 

@@ -1,6 +1,5 @@
 use actix_web::{get, post, web, HttpRequest, HttpResponse};
 use rusqlite::params;
-use serde::Deserialize;
 
 use crate::config::Config;
 use crate::error::ApiError;
@@ -231,6 +230,28 @@ pub async fn webhook(
         .get()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
+    // SV-M9: process each event atomically and idempotently. The event id is
+    // recorded in the SAME transaction as its side effects, so a replayed/retried
+    // delivery is a no-op, and a processing failure rolls back the id (letting
+    // Stripe retry) rather than marking it done.
+    let event_id = event["id"].as_str().unwrap_or("");
+    if event_id.is_empty() {
+        return Err(ApiError::BadRequest("Missing Stripe event id".to_string()));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let first_time = tx.execute(
+        "INSERT OR IGNORE INTO processed_stripe_events (event_id) VALUES (?1)",
+        params![event_id],
+    )?;
+    if first_time == 0 {
+        // Duplicate delivery — already handled. Ack without reprocessing.
+        return Ok(HttpResponse::Ok().finish());
+    }
+
     match event_type {
         "checkout.session.completed" => {
             let customer_id = event["data"]["object"]["customer"]
@@ -241,7 +262,7 @@ pub async fn webhook(
                 .unwrap_or("");
 
             if !customer_id.is_empty() && !subscription_id.is_empty() {
-                conn.execute(
+                tx.execute(
                     "UPDATE subscriptions SET
                         stripe_subscription_id = ?1,
                         plan = 'maraicher',
@@ -267,7 +288,7 @@ pub async fn webhook(
                             .unwrap_or_default()
                     });
 
-                conn.execute(
+                tx.execute(
                     "UPDATE subscriptions SET
                         status = 'active',
                         current_period_end = ?1,
@@ -277,13 +298,41 @@ pub async fn webhook(
                 )?;
             }
         }
+        // SV-H4: previously unhandled. Persist the REAL Stripe status so that
+        // downgrades (past_due, unpaid, incomplete*, paused) revoke access and
+        // trial->active transitions are reflected. require_active_subscription
+        // grants only 'active'/'trialing', so any other status denies cloud sync.
+        "customer.subscription.updated" | "customer.subscription.created" => {
+            let obj = &event["data"]["object"];
+            let subscription_id = obj["id"].as_str().unwrap_or("");
+            let status = obj["status"].as_str().unwrap_or("");
+            let period_end = obj["current_period_end"].as_i64();
+
+            if !subscription_id.is_empty() && !status.is_empty() {
+                let period_end_str = period_end.map(|ts| {
+                    chrono::DateTime::from_timestamp(ts, 0)
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_default()
+                });
+
+                tx.execute(
+                    "UPDATE subscriptions SET
+                        plan = 'maraicher',
+                        status = ?1,
+                        current_period_end = ?2,
+                        updated_at = datetime('now')
+                     WHERE stripe_subscription_id = ?3",
+                    params![status, period_end_str, subscription_id],
+                )?;
+            }
+        }
         "customer.subscription.deleted" => {
             let subscription_id = event["data"]["object"]["id"]
                 .as_str()
                 .unwrap_or("");
 
             if !subscription_id.is_empty() {
-                conn.execute(
+                tx.execute(
                     "UPDATE subscriptions SET
                         plan = 'jardinier',
                         status = 'canceled',
@@ -301,6 +350,9 @@ pub async fn webhook(
             // Ignore unhandled event types
         }
     }
+
+    tx.commit()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(HttpResponse::Ok().finish())
 }
@@ -381,14 +433,4 @@ pub fn require_active_subscription(
             "Active Maraicher subscription required for cloud sync".to_string(),
         )),
     }
-}
-
-/// Deserialization helper for Stripe events (unused but available for typed parsing).
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct StripeEvent {
-    id: String,
-    #[serde(rename = "type")]
-    event_type: String,
-    data: serde_json::Value,
 }
