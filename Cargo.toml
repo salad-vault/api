@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 actix-web = "4"
 actix-rt = "2"
 rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite_migration = "1"
 r2d2 = "0.8"
 r2d2_sqlite = "0.24"
 serde = { version = "1", features = ["derive"] }
@@ -32,3 +33,4 @@ aes-gcm = "0.10"
 data-encoding = "2"
 reqwest = { version = "0.12", features = ["json"] }
 actix-cors = "0.7"
+actix-governor = "0.10"
