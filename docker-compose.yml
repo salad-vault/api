@@ -1,0 +1,25 @@
+# SaladVault API — auto-hébergement / self-hosting
+#
+#   cp .env.example .env      # puis remplacer JWT_SECRET et MFA_ENCRYPTION_KEY
+#   docker compose up -d --build
+#
+# Le port n'est exposé que sur 127.0.0.1 : placez un reverse proxy TLS devant
+# (Caddy, nginx, Traefik…) — voir SELF_HOSTING.md. Le serveur refuse de démarrer
+# tant que les secrets de .env sont laissés à leur placeholder (secure-by-default).
+
+services:
+  api:
+    build: .
+    container_name: saladvault-api
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - saladvault_data:/data
+    restart: unless-stopped
+
+volumes:
+  # Base SQLite chiffrée côté client (le serveur ne stocke que des blobs)
+  saladvault_data:
+    driver: local

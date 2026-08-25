@@ -139,23 +139,3 @@ pub struct VerifyCodeRequest {
 pub struct VerifyCodeResponse {
     pub verified: bool,
 }
-
-// ── Subscription ──
-
-#[derive(Debug, Serialize)]
-pub struct SubscriptionStatusResponse {
-    pub plan: String,
-    pub status: String,
-    pub trial_end: Option<String>,
-    pub current_period_end: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CheckoutSessionResponse {
-    pub checkout_url: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PortalSessionResponse {
-    pub portal_url: String,
-}

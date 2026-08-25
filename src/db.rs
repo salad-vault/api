@@ -140,6 +140,13 @@ fn migrations() -> Migrations<'static> {
                 processed_at TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         ),
+        // M4: SaladVault is free and self-hosted — billing is gone. Drop the
+        // Stripe-era tables (created in M1/M3). Sync is now open to every
+        // account on the server. Appended at the end, never edit a past one.
+        M::up(
+            "DROP TABLE IF EXISTS processed_stripe_events;
+             DROP TABLE IF EXISTS subscriptions;",
+        ),
     ])
 }
 

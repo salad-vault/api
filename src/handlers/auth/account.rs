@@ -15,8 +15,8 @@ type DbPool = web::Data<crate::db::DbPool>;
 /// POST /auth/account/delete
 ///
 /// Delete the authenticated user's account. Requires a valid TOTP code.
-/// Cancels any active Stripe subscription (best-effort) and deletes all
-/// user data from the database (cascading FKs handle related tables).
+/// Deletes all user data from the database (cascading FKs handle related
+/// tables: vault, refresh tokens, MFA secrets, Dead Man's Switch config).
 #[post("/auth/account/delete")]
 pub async fn delete_account(
     db: DbPool,
@@ -48,41 +48,6 @@ pub async fn delete_account(
     if !verify_totp(&totp_secret, &body.totp_code, 1) {
         record_mfa_failure(&conn, &blind_id)?; // SV-M8
         return Err(ApiError::Unauthorized("Invalid credentials".to_string()));
-    }
-
-    // Cancel Stripe subscription if active (best-effort)
-    if !config.stripe_secret_key.is_empty() {
-        let stripe_data: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT stripe_customer_id, stripe_subscription_id FROM subscriptions WHERE blind_id = ?1",
-                params![blind_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
-
-        if let Some((customer_id, sub_id)) = stripe_data {
-            let client = reqwest::Client::new();
-
-            // Cancel subscription if exists
-            if let Some(ref sid) = sub_id {
-                if !sid.is_empty() {
-                    let _ = client
-                        .delete(format!("https://api.stripe.com/v1/subscriptions/{sid}"))
-                        .header("Authorization", format!("Bearer {}", config.stripe_secret_key))
-                        .send()
-                        .await;
-                }
-            }
-
-            // Delete Stripe customer
-            if !customer_id.is_empty() {
-                let _ = client
-                    .delete(format!("https://api.stripe.com/v1/customers/{customer_id}"))
-                    .header("Authorization", format!("Bearer {}", config.stripe_secret_key))
-                    .send()
-                    .await;
-            }
-        }
     }
 
     // Delete user — CASCADE handles all related tables

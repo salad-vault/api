@@ -1,10 +1,11 @@
 use actix_web::web;
 
-use crate::handlers::{auth, deadman, health, subscription, sync};
+use crate::handlers::{auth, deadman, health, sync};
 
 /// Register all API routes.
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(health::health)
+        .service(health::server_info)
         // Auth
         .service(auth::register)
         .service(auth::login)
@@ -20,11 +21,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(sync::get_vault)
         .service(sync::put_vault)
         .service(sync::sync_status)
-        // Subscription
-        .service(subscription::subscription_status)
-        .service(subscription::create_checkout)
-        .service(subscription::create_portal)
-        .service(subscription::webhook)
         // Dead Man's Switch
         .service(deadman::heartbeat)
         .service(deadman::status)
