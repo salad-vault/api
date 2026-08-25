@@ -12,7 +12,8 @@ use crate::config::Config;
 use crate::db;
 use crate::routes;
 
-/// Build a test config with known secrets.
+/// Build a test config with known secrets. SMTP is left empty, which models
+/// the common self-hosted setup: no email verification at registration.
 fn test_config() -> Config {
     Config {
         host: "127.0.0.1".to_string(),
@@ -25,12 +26,17 @@ fn test_config() -> Config {
         smtp_port: 587,
         smtp_user: String::new(),
         smtp_pass: String::new(),
-        smtp_from: "test@saladvault.com".to_string(),
+        smtp_from: "test@localhost".to_string(),
         mfa_encryption_key: [0x42u8; 32],
-        stripe_secret_key: String::new(),
-        stripe_webhook_secret: String::new(),
-        stripe_price_id_maraicher: String::new(),
     }
+}
+
+/// Same config but with an SMTP relay declared: email verification becomes
+/// mandatory before `/auth/register` (no email is actually sent in tests).
+fn test_config_with_smtp() -> Config {
+    let mut c = test_config();
+    c.smtp_host = "smtp.test.invalid".to_string();
+    c
 }
 
 /// Generate a 6-digit TOTP code for a given secret and time step (RFC 6238).
@@ -59,8 +65,8 @@ fn decrypt_totp_secret(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Seed a verified `email_verifications` row so `/auth/register` passes its
-/// email-verification gate. The real flow performs this via the
-/// send-code / verify-code endpoints; tests short-circuit it.
+/// email-verification gate on an SMTP-enabled server. The real flow performs
+/// this via the send-code / verify-code endpoints; tests short-circuit it.
 fn seed_verified_email(pool: &db::DbPool, blind_id: &str) {
     let conn = pool.get().unwrap();
     conn.execute(
@@ -71,17 +77,92 @@ fn seed_verified_email(pool: &db::DbPool, blind_id: &str) {
     .unwrap();
 }
 
-/// Build a valid Stripe webhook signature header (`t=…,v1=…`) for a payload.
-fn stripe_sig(secret: &str, ts: i64, payload: &str) -> String {
-    use sha2::Sha256;
-    let signed = format!("{ts}.{payload}");
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(signed.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
-    format!("t={ts},v1={sig}")
+// ── Tests ──
+
+#[actix_web::test]
+async fn test_server_info_reports_smtp_capabilities() {
+    // Without SMTP: clients must skip email verification, deadman unavailable.
+    let pool = db::create_pool_in_memory().unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool))
+            .app_data(web::Data::new(test_config()))
+            .configure(routes::configure),
+    )
+    .await;
+    let req = test::TestRequest::get().uri("/server/info").to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["email_verification_required"], false);
+    assert_eq!(body["deadman_switch_available"], false);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+
+    // With SMTP: both capabilities are advertised.
+    let pool = db::create_pool_in_memory().unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool))
+            .app_data(web::Data::new(test_config_with_smtp()))
+            .configure(routes::configure),
+    )
+    .await;
+    let req = test::TestRequest::get().uri("/server/info").to_request();
+    let body: serde_json::Value =
+        test::read_body_json(test::call_service(&app, req).await).await;
+    assert_eq!(body["email_verification_required"], true);
+    assert_eq!(body["deadman_switch_available"], true);
 }
 
-// ── Tests ──
+#[actix_web::test]
+async fn test_register_requires_verified_email_only_when_smtp_configured() {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt = b64.encode([0u8; 32]);
+    let body = serde_json::json!({
+        "blind_id": "smtp_gate_blind_id",
+        "auth_hash": "fakehash123",
+        "auth_salt": salt,
+    });
+
+    // SMTP configured, no verified row → 400 (gate active).
+    let pool = db::create_pool_in_memory().unwrap();
+    let db_data = web::Data::new(pool);
+    let app = test::init_service(
+        App::new()
+            .app_data(db_data.clone())
+            .app_data(web::Data::new(test_config_with_smtp()))
+            .configure(routes::configure),
+    )
+    .await;
+    let req = test::TestRequest::post()
+        .uri("/auth/register")
+        .set_json(&body)
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 400);
+
+    // Same server, once the email is verified → 201.
+    seed_verified_email(db_data.get_ref(), "smtp_gate_blind_id");
+    let req = test::TestRequest::post()
+        .uri("/auth/register")
+        .set_json(&body)
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 201);
+
+    // Without SMTP, send-code is refused explicitly (not silently ignored).
+    let pool = db::create_pool_in_memory().unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool))
+            .app_data(web::Data::new(test_config()))
+            .configure(routes::configure),
+    )
+    .await;
+    let req = test::TestRequest::post()
+        .uri("/auth/email/send-code")
+        .set_json(serde_json::json!({ "blind_id": "x", "email": "someone@example.com" }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 400);
+}
 
 #[actix_web::test]
 async fn test_health_endpoint() {
@@ -120,9 +201,7 @@ async fn test_register_duplicate_rejected() {
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64.encode([0u8; 32]);
 
-    // /auth/register requires a prior verified email (real flow: send/verify code).
-    seed_verified_email(db_data.get_ref(), "test_blind_id_001");
-
+    // No SMTP in test_config → no email verification step before /auth/register.
     let register_body = serde_json::json!({
         "blind_id": "test_blind_id_001",
         "auth_hash": "fakehash123",
@@ -164,9 +243,8 @@ async fn test_full_register_mfa_login_sync_flow() {
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64.encode([0u8; 32]);
     let blind_id = "full_flow_test_blind_id";
-    seed_verified_email(db_data.get_ref(), blind_id);
 
-    // ── Step 1: Register ──
+    // ── Step 1: Register (no SMTP → no email verification step) ──
     let req = test::TestRequest::post()
         .uri("/auth/register")
         .set_json(serde_json::json!({
@@ -240,16 +318,7 @@ async fn test_full_register_mfa_login_sync_flow() {
     let body: serde_json::Value = test::read_body_json(resp).await;
     let access_token = body["access_token"].as_str().unwrap().to_string();
 
-    // ── Step 5b: Insert active subscription for sync tests ──
-    {
-        let conn = db_data.get().unwrap();
-        conn.execute(
-            "INSERT INTO subscriptions (blind_id, stripe_customer_id, plan, status) VALUES (?1, 'cus_test', 'maraicher', 'active')",
-            rusqlite::params![blind_id],
-        ).unwrap();
-    }
-
-    // ── Step 6: Sync — push a vault blob ──
+    // ── Step 6: Sync — push a vault blob (free for every account, no plan gate) ──
     let vault_data = b64.encode(b"encrypted_vault_data_here");
     let req = test::TestRequest::put()
         .uri("/sync/vault")
@@ -402,7 +471,6 @@ async fn test_mfa_lockout_blocks_challenge_reissue() {
     let salt = b64.encode([0u8; 32]);
     let blind_id = "mfa_lockout_blind_id";
     let auth_hash = "argon2_hash_placeholder";
-    seed_verified_email(db_data.get_ref(), blind_id);
 
     // ── Register + enable MFA ──
     let req = test::TestRequest::post()
@@ -494,86 +562,6 @@ async fn test_mfa_lockout_blocks_challenge_reissue() {
         429,
         "re-issuing a challenge during lockout must be blocked"
     );
-}
-
-#[actix_web::test]
-async fn test_webhook_subscription_downgrade_and_idempotency() {
-    // SV-H4 + SV-M9: a customer.subscription.updated with status 'past_due' must
-    // revoke access (status persisted, gate denies), and a replayed event id is
-    // an idempotent no-op.
-    let pool = db::create_pool_in_memory().unwrap();
-    let db_data = web::Data::new(pool);
-    let mut config = test_config();
-    config.stripe_webhook_secret = "whsec_test".to_string();
-    let config_data = web::Data::new(config);
-
-    {
-        let conn = db_data.get().unwrap();
-        conn.execute(
-            "INSERT INTO server_users (blind_id, auth_hash, auth_salt) VALUES ('wb_user', 'h', X'00')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO subscriptions (blind_id, stripe_customer_id, stripe_subscription_id, plan, status)
-             VALUES ('wb_user', 'cus_x', 'sub_test', 'maraicher', 'active')",
-            [],
-        )
-        .unwrap();
-    }
-
-    let app = test::init_service(
-        App::new()
-            .app_data(db_data.clone())
-            .app_data(config_data)
-            .configure(routes::configure),
-    )
-    .await;
-
-    let payload = serde_json::json!({
-        "id": "evt_1",
-        "type": "customer.subscription.updated",
-        "data": { "object": { "id": "sub_test", "status": "past_due", "current_period_end": 1_900_000_000_i64 } }
-    })
-    .to_string();
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let sig = stripe_sig("whsec_test", now, &payload);
-
-    // ── First delivery → processed, access revoked ──
-    let req = test::TestRequest::post()
-        .uri("/subscription/webhook")
-        .insert_header(("Stripe-Signature", sig.clone()))
-        .set_payload(payload.clone())
-        .to_request();
-    assert_eq!(test::call_service(&app, req).await.status(), 200);
-
-    {
-        let conn = db_data.get().unwrap();
-        let status: String = conn
-            .query_row(
-                "SELECT status FROM subscriptions WHERE blind_id = 'wb_user'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "past_due", "status must reflect the Stripe downgrade");
-        assert!(
-            crate::handlers::subscription::require_active_subscription(&conn, "wb_user").is_err(),
-            "cloud sync must be denied after a downgrade"
-        );
-    }
-
-    // ── Replay the same event id → idempotent no-op (still 200) ──
-    let req2 = test::TestRequest::post()
-        .uri("/subscription/webhook")
-        .insert_header(("Stripe-Signature", sig))
-        .set_payload(payload)
-        .to_request();
-    assert_eq!(test::call_service(&app, req2).await.status(), 200);
 }
 
 #[actix_web::test]

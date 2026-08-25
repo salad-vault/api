@@ -46,17 +46,21 @@ pub async fn register(
         return Err(ApiError::Conflict("Account already exists".to_string()));
     }
 
-    // Check email verification
-    let verified: bool = conn
-        .query_row(
-            "SELECT verified FROM email_verifications WHERE blind_id = ?1",
-            params![body.blind_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
+    // Check email verification — only when this server can send emails.
+    // Self-hosted servers without SMTP skip the step entirely (the client
+    // learns this from GET /server/info before registering).
+    if config.email_verification_enabled() {
+        let verified: bool = conn
+            .query_row(
+                "SELECT verified FROM email_verifications WHERE blind_id = ?1",
+                params![body.blind_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
 
-    if !verified {
-        return Err(ApiError::BadRequest("Email not verified".to_string()));
+        if !verified {
+            return Err(ApiError::BadRequest("Email not verified".to_string()));
+        }
     }
 
     // Decode auth_salt from base64
@@ -230,6 +234,12 @@ pub async fn send_verification_code(
             }
             _ => false,
         }
+    }
+
+    if !config.email_verification_enabled() {
+        return Err(ApiError::BadRequest(
+            "Email verification is not enabled on this server".to_string(),
+        ));
     }
 
     if !is_plausible_email(&body.email) {

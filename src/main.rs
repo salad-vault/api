@@ -19,8 +19,9 @@ use std::net::{IpAddr, SocketAddr};
 /// Uses Actix's `realip_remote_addr()`, which reads the `Forwarded` /
 /// `X-Forwarded-For` headers and falls back to the raw TCP peer address.
 ///
-/// SECURITY: this MUST run behind a trusted reverse proxy (nginx on the OVH VPS)
-/// that overwrites `X-Forwarded-For` with the genuine client IP. If the API is
+/// SECURITY: this MUST run behind a trusted reverse proxy (nginx, Caddy, Traefik…
+/// — see SELF_HOSTING.md) that overwrites `X-Forwarded-For` with the genuine
+/// client IP. If the API is
 /// ever exposed directly to the internet, a client could forge that header to
 /// rotate fake IPs and bypass the limit — in that case key on the peer address
 /// instead (actix-governor's default `PeerIpKeyExtractor`).

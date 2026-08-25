@@ -15,7 +15,8 @@ pub struct Config {
     pub jwt_access_lifetime_secs: i64,
     /// JWT refresh token lifetime in seconds (default: 2592000 = 30 days)
     pub jwt_refresh_lifetime_secs: i64,
-    /// SMTP server host for Dead Man's Switch emails
+    /// SMTP server host. Optional: when empty, email verification at
+    /// registration is skipped and the Dead Man's Switch cannot send emails.
     pub smtp_host: String,
     /// SMTP server port
     pub smtp_port: u16,
@@ -27,12 +28,6 @@ pub struct Config {
     pub smtp_from: String,
     /// 32-byte key for encrypting TOTP secrets at rest (hex-encoded in env)
     pub mfa_encryption_key: [u8; 32],
-    /// Stripe secret API key
-    pub stripe_secret_key: String,
-    /// Stripe webhook signing secret
-    pub stripe_webhook_secret: String,
-    /// Stripe Price ID for Maraicher Pro plan
-    pub stripe_price_id_maraicher: String,
 }
 
 impl Config {
@@ -65,10 +60,7 @@ impl Config {
             smtp_user: std::env::var("SMTP_USER").unwrap_or_default(),
             smtp_pass: std::env::var("SMTP_PASS").unwrap_or_default(),
             smtp_from: std::env::var("SMTP_FROM")
-                .unwrap_or_else(|_| "noreply@saladvault.com".to_string()),
-            stripe_secret_key: std::env::var("STRIPE_SECRET_KEY").unwrap_or_default(),
-            stripe_webhook_secret: std::env::var("STRIPE_WEBHOOK_SECRET").unwrap_or_default(),
-            stripe_price_id_maraicher: std::env::var("STRIPE_PRICE_ID_MARAICHER").unwrap_or_default(),
+                .unwrap_or_else(|_| "noreply@localhost".to_string()),
             mfa_encryption_key: {
                 let key_hex = std::env::var("MFA_ENCRYPTION_KEY").unwrap_or_else(|_| {
                     "0000000000000000000000000000000000000000000000000000000000000000"
@@ -86,6 +78,13 @@ impl Config {
                     )
             },
         }
+    }
+
+    /// Whether an SMTP relay is configured. Drives two optional features:
+    /// email verification at registration and the Dead Man's Switch delivery.
+    /// Self-hosted servers without SMTP simply skip both.
+    pub fn email_verification_enabled(&self) -> bool {
+        !self.smtp_host.trim().is_empty()
     }
 
     /// Validate that production-critical secrets are neither empty, too short,
@@ -116,15 +115,6 @@ impl Config {
         // would make TOTP secrets trivially decryptable at rest.
         if self.mfa_encryption_key == [0u8; 32] {
             problems.push("MFA_ENCRYPTION_KEY (cle nulle par defaut)");
-        }
-
-        // Stripe secrets: required for billing and for verifying webhook
-        // signatures; empty values disable those protections.
-        if self.stripe_webhook_secret.trim().is_empty() {
-            problems.push("STRIPE_WEBHOOK_SECRET (vide)");
-        }
-        if self.stripe_secret_key.trim().is_empty() {
-            problems.push("STRIPE_SECRET_KEY (vide)");
         }
 
         if problems.is_empty() {
@@ -182,17 +172,31 @@ mod tests {
             smtp_port: 587,
             smtp_user: String::new(),
             smtp_pass: String::new(),
-            smtp_from: "noreply@saladvault.com".to_string(),
+            smtp_from: "noreply@localhost".to_string(),
             mfa_encryption_key: [7u8; 32],
-            stripe_secret_key: "sk_test_abc123".to_string(),
-            stripe_webhook_secret: "whsec_abc123".to_string(),
-            stripe_price_id_maraicher: "price_abc123".to_string(),
         }
     }
 
     #[test]
     fn accepts_robust_secrets() {
         assert!(valid_config().validate_for_prod().is_ok());
+    }
+
+    #[test]
+    fn smtp_is_optional_for_prod() {
+        // A self-hosted server without SMTP must still boot in production mode.
+        let c = valid_config();
+        assert!(!c.email_verification_enabled());
+        assert!(c.validate_for_prod().is_ok());
+    }
+
+    #[test]
+    fn email_verification_follows_smtp_host() {
+        let mut c = valid_config();
+        c.smtp_host = "smtp.example.org".to_string();
+        assert!(c.email_verification_enabled());
+        c.smtp_host = "   ".to_string();
+        assert!(!c.email_verification_enabled());
     }
 
     #[test]
@@ -223,17 +227,6 @@ mod tests {
         let mut c = valid_config();
         c.mfa_encryption_key = [0u8; 32];
         assert!(c.validate_for_prod().is_err());
-    }
-
-    #[test]
-    fn rejects_empty_stripe_secrets() {
-        let mut c = valid_config();
-        c.stripe_secret_key = String::new();
-        assert!(c.validate_for_prod().is_err());
-
-        let mut c2 = valid_config();
-        c2.stripe_webhook_secret = "   ".to_string();
-        assert!(c2.validate_for_prod().is_err());
     }
 
     #[test]
